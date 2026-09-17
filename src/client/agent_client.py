@@ -18,7 +18,7 @@ from client.vault_client import (
 
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
-DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_TIMEOUT_SECONDS = 900.0
 CAPABILITY_REFRESH_MARGIN_SECONDS = 30
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
@@ -36,23 +36,32 @@ class ConfidentialAgentClient:
         key_file: str | Path | None = None,
         user_key: bytes | str | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        allow_no_vault: bool = False,
+        no_vault: bool = False,
     ) -> None:
+        """初始化当前对象。"""
         self.user_id = self._validate_user_id(user_id)
         self.api_base_url = api_base_url.rstrip("/")
         self.session_id = session_id or f"conversation-{secrets.token_hex(8)}"
         self.timeout_seconds = timeout_seconds
+        self.allow_no_vault = bool(allow_no_vault)
+        self._no_vault_mode = bool(no_vault)
         self.key_file = Path(key_file).expanduser() if key_file else self.default_key_file(self.user_id)
 
-        self.user_key = self._resolve_user_key(user_key)
-        self._provisioning_client = VaultProvisioningClient(
-            self.api_base_url,
-            timeout_seconds=timeout_seconds,
-        )
+        self.user_key: bytes | None = None
+        self._provisioning_client: VaultProvisioningClient | None = None
+        if not self._no_vault_mode:
+            self.user_key = self._resolve_user_key(user_key)
+            self._provisioning_client = VaultProvisioningClient(
+                self.api_base_url,
+                timeout_seconds=timeout_seconds,
+            )
         self._access: ProvisionedVaultAccess | None = None
         self._capability_expires_at = 0.0
 
     @staticmethod
     def _validate_user_id(user_id: str) -> str:
+        """校验用户信息、id。"""
         normalized = str(user_id).strip()
         if not _USER_ID_RE.fullmatch(normalized):
             raise AgentClientError(
@@ -63,6 +72,7 @@ class ConfidentialAgentClient:
     @staticmethod
     def default_key_file(user_id: str) -> Path:
         # 每个用户使用独立文件，避免把长期密钥写入项目目录或 shell 历史。
+        """返回用户默认 Fernet key 文件路径。"""
         return (
             Path.home()
             / ".config"
@@ -72,6 +82,7 @@ class ConfidentialAgentClient:
         )
 
     def _resolve_user_key(self, user_key: bytes | str | None) -> bytes:
+        """读取或生成客户端本地用户 Fernet key。"""
         if user_key is not None:
             return VaultProvisioningClient._normalize_user_key(user_key)
 
@@ -88,6 +99,7 @@ class ConfidentialAgentClient:
         return self._write_new_key_file(Fernet.generate_key())
 
     def _write_new_key_file(self, key: bytes) -> bytes:
+        """把新生成的用户 key 写入本地文件。"""
         try:
             self.key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(self.key_file.parent, 0o700)
@@ -114,6 +126,7 @@ class ConfidentialAgentClient:
         payload: dict[str, Any],
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        """向服务端发送 JSON 请求并返回响应。"""
         request_headers = {"Content-Type": "application/json"}
         request_headers.update(headers or {})
         request = urllib.request.Request(
@@ -137,7 +150,15 @@ class ConfidentialAgentClient:
             if detail:
                 message = f"{message}: {detail}"
             raise AgentClientError(message) from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except TimeoutError as exc:
+            raise AgentClientError(
+                f"Agent 请求超时（等待 {self.timeout_seconds:g} 秒）"
+            ) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise AgentClientError(
+                    f"Agent 请求超时（等待 {self.timeout_seconds:g} 秒）"
+                ) from exc
             raise AgentClientError(f"无法连接 Agent 服务: {self.api_base_url}") from exc
         except json.JSONDecodeError as exc:
             raise AgentClientError("Agent 返回了无效 JSON") from exc
@@ -146,7 +167,14 @@ class ConfidentialAgentClient:
             raise AgentClientError("Agent 返回了非对象响应")
         return data
 
-    def provision(self, force: bool = False) -> ProvisionedVaultAccess:
+    def provision(self, force: bool = False) -> ProvisionedVaultAccess | None:
+        """注入当前函数的核心逻辑。"""
+        if self._no_vault_mode:
+            return None
+
+        if self._provisioning_client is None or self.user_key is None:
+            raise AgentClientError("Vault 客户端未初始化")
+
         now = time.monotonic()
         if (
             not force
@@ -161,6 +189,11 @@ class ConfidentialAgentClient:
                 self.user_key,
             )
         except VaultClientError as exc:
+            if self.allow_no_vault:
+                self._no_vault_mode = True
+                self._access = None
+                self._capability_expires_at = 0.0
+                return None
             raise AgentClientError(
                 f"Vault 初始化失败；请确认服务已启动，并确认密钥文件正确: {self.key_file}"
             ) from exc
@@ -174,12 +207,14 @@ class ConfidentialAgentClient:
         return access
 
     def chat(self, message: str) -> str:
+        """发送聊天请求并返回助手回复。"""
         message = message.strip()
         if not message:
             raise AgentClientError("消息不能为空")
 
         for attempt in range(2):
             access = self.provision(force=attempt > 0)
+            headers = {"X-Vault-Capability": access.capability} if access is not None else {}
             try:
                 response = self._post_json(
                     "/chat",
@@ -187,11 +222,11 @@ class ConfidentialAgentClient:
                         "session_id": self.session_id,
                         "message": message,
                     },
-                    {
-                        "X-Vault-Capability": access.capability,
-                    },
+                    headers,
                 )
             except AgentClientError:
+                if self._no_vault_mode:
+                    raise
                 if attempt == 0:
                     continue
                 raise

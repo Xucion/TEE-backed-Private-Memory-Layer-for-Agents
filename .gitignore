@@ -1,6 +1,5 @@
 # Python cache, test, and build outputs
 __pycache__/
-**/__pycache__/
 *.py[cod]
 *.pyo
 *.pyd
@@ -11,11 +10,8 @@ htmlcov/
 .pytest_cache/
 .hypothesis/
 .mypy_cache/
-.dmypy.json
-dmypy.json
 .ruff_cache/
 .cache/
-.ipynb_checkpoints/
 .tox/
 .nox/
 build/
@@ -43,8 +39,6 @@ env/
 *.swp
 *~
 memories.enc
-
-# Per-user vault state generated at runtime
 vault_data/
 
 # Gramine generated files
