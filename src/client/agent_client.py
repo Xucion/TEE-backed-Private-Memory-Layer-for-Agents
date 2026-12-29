@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import secrets
@@ -10,6 +11,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet
 
+from common.capability_errors import INVALID_CAPABILITY
 from client.vault_client import (
     ProvisionedVaultAccess,
     VaultClientError,
@@ -18,13 +20,17 @@ from client.vault_client import (
 
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
-DEFAULT_TIMEOUT_SECONDS = 900.0
+DEFAULT_TIMEOUT_SECONDS = 30.0
 CAPABILITY_REFRESH_MARGIN_SECONDS = 30
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
 class AgentClientError(Exception):
     """高级客户端无法初始化身份或完成聊天请求。"""
+
+
+class InvalidCapabilityError(AgentClientError):
+    """服务端明确拒绝了当前凭证，消息尚未交给模型。"""
 
 
 class ConfidentialAgentClient:
@@ -43,9 +49,14 @@ class ConfidentialAgentClient:
         self.user_id = self._validate_user_id(user_id)
         self.api_base_url = api_base_url.rstrip("/")
         self.session_id = session_id or f"conversation-{secrets.token_hex(8)}"
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise AgentClientError("请求超时秒数必须是有限正数")
         self.timeout_seconds = timeout_seconds
-        self.allow_no_vault = bool(allow_no_vault)
-        self._no_vault_mode = bool(no_vault)
+        if not isinstance(no_vault, bool):
+            raise AgentClientError("no_vault 必须是布尔值")
+        if allow_no_vault and not no_vault:
+            raise AgentClientError("已停用自动降级。无长期记忆聊天请显式设置 no_vault=True")
+        self._no_vault_mode = no_vault
         self.key_file = Path(key_file).expanduser() if key_file else self.default_key_file(self.user_id)
 
         self.user_key: bytes | None = None
@@ -146,6 +157,8 @@ class ConfidentialAgentClient:
                 detail = str(error_data.get("detail", "")).strip()
             except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
                 pass
+            if exc.code == 401 and detail == INVALID_CAPABILITY:
+                raise InvalidCapabilityError("Vault 凭证无效或已过期") from exc
             message = f"Agent 请求失败，HTTP {exc.code}"
             if detail:
                 message = f"{message}: {detail}"
@@ -168,7 +181,7 @@ class ConfidentialAgentClient:
         return data
 
     def provision(self, force: bool = False) -> ProvisionedVaultAccess | None:
-        """注入当前函数的核心逻辑。"""
+        """复用有效凭证，或通过安全信道重新申请。"""
         if self._no_vault_mode:
             return None
 
@@ -183,19 +196,16 @@ class ConfidentialAgentClient:
         ):
             return self._access
 
+        self._access = None
+        self._capability_expires_at = 0.0
         try:
             access = self._provisioning_client.provision(
                 self.user_id,
                 self.user_key,
             )
         except VaultClientError as exc:
-            if self.allow_no_vault:
-                self._no_vault_mode = True
-                self._access = None
-                self._capability_expires_at = 0.0
-                return None
             raise AgentClientError(
-                f"Vault 初始化失败；请确认服务已启动，并确认密钥文件正确: {self.key_file}"
+                f"Vault 凭证申请失败，请检查服务和密钥文件 {self.key_file}。{exc}"
             ) from exc
 
         self._access = access
@@ -221,15 +231,16 @@ class ConfidentialAgentClient:
                     {
                         "session_id": self.session_id,
                         "message": message,
+                        "no_vault": self._no_vault_mode,
                     },
                     headers,
                 )
-            except AgentClientError:
-                if self._no_vault_mode:
+            except InvalidCapabilityError:
+                self._access = None
+                self._capability_expires_at = 0.0
+                if self._no_vault_mode or attempt > 0:
                     raise
-                if attempt == 0:
-                    continue
-                raise
+                continue
 
             reply = response.get("reply")
             if not isinstance(reply, str):

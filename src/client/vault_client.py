@@ -49,7 +49,13 @@ class VaultProvisioningClient:
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
                 data = json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, json.JSONDecodeError) as exc:
+        except (TimeoutError, urllib.error.URLError) as exc:
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise VaultClientError(
+                    f"Vault 请求超时（等待 {self._timeout_seconds:g} 秒）"
+                ) from exc
+            raise VaultClientError(f"FastAPI relay 请求失败: {path}") from exc
+        except json.JSONDecodeError as exc:
             raise VaultClientError(f"FastAPI relay 请求失败: {path}") from exc
 
         if not isinstance(data, dict):

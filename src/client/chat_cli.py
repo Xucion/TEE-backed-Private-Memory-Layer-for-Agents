@@ -17,7 +17,7 @@ from client.agent_client import (
 def _build_parser() -> argparse.ArgumentParser:
     """构建命令行参数解析器。"""
     parser = argparse.ArgumentParser(
-        description="Confidential Agent Memory Vault 用户端"
+        description="TEE-backed Private Memory Layer for Agents 用户端"
     )
     parser.add_argument(
         "--user",
@@ -62,7 +62,6 @@ def main() -> None:
             session_id=args.session,
             key_file=args.key_file,
             timeout_seconds=args.timeout,
-            allow_no_vault=args.no_vault,
             no_vault=args.no_vault,
         )
         client.provision()
@@ -71,7 +70,7 @@ def main() -> None:
 
     print(f"Agent 客户端已启动，user_id={client.user_id}")
     print(f"session_id={client.session_id}")
-    if client._no_vault_mode:
+    if args.no_vault:
         print("Vault 未启用：当前为无长期记忆模式。")
     else:
         print(f"用户密钥文件: {client.key_file}")

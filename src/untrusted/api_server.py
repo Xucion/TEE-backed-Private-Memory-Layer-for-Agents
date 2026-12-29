@@ -3,8 +3,9 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
+from common.capability_errors import INSUFFICIENT_SCOPE, INVALID_CAPABILITY
 from untrusted.agent_runtime import AgentService, AgentServiceError
 from interface.vault_api import VaultApiError, relay_vault_request
 
@@ -33,7 +34,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(
-    title="Confidential Agent Memory Vault API",
+    title="TEE-backed Private Memory Layer for Agents API",
     lifespan=lifespan,
 )
 
@@ -41,6 +42,7 @@ app = FastAPI(
 class ChatRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1)
+    no_vault: StrictBool = False
 
 
 class ChatResponse(BaseModel):
@@ -110,6 +112,11 @@ def chat(
 ) -> ChatResponse:
     # 输入聊天请求和 capability header；输出 Agent 回复；作用是用 capability 调用 vault 数据面。
     """发送聊天请求并返回助手回复。"""
+    if payload.no_vault and vault_capability is not None:
+        raise HTTPException(status_code=400, detail="no_vault 与凭证不能同时使用")
+    if not payload.no_vault and not vault_capability:
+        raise HTTPException(status_code=401, detail="missing_capability")
+
     service = get_agent_service(request)
 
     try:
@@ -118,6 +125,12 @@ def chat(
             session_id=payload.session_id,
             user_message=payload.message,
         )
+    except VaultApiError as exc:
+        if exc.code == INVALID_CAPABILITY:
+            raise HTTPException(status_code=401, detail=INVALID_CAPABILITY) from exc
+        if exc.code == INSUFFICIENT_SCOPE:
+            raise HTTPException(status_code=403, detail=INSUFFICIENT_SCOPE) from exc
+        raise HTTPException(status_code=503, detail="Vault 检索失败，请稍后重试") from exc
     except AgentServiceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

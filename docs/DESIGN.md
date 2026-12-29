@@ -1,4 +1,4 @@
-# Confidential Agent Memory Vault Design
+# TEE-backed Private Memory Layer for Agents 设计说明
 
 本文档记录当前系统的可信边界、安全假设、原型限制和后续 SGX 迁移方向。当前项目已经完成 Gramine direct 原型验证，并加入了模拟 RA、安全信道、per-user key 注入和用户隔离记忆文件；但 direct 模式和模拟 RA 不提供真实硬件级机密性。
 
@@ -24,8 +24,15 @@
 ```text
 [TEE 外部 / untrusted 目标]
 
+src/client/agent_client.py 和 src/client/vault_client.py
+  - 在用户端保管 Fernet 密钥，验证模拟 quote，注入密钥并刷新 capability
+
+src/untrusted/api_server.py 和 src/untrusted/agent_runtime.py
+  - 转发握手和密钥注入密文
+  - 使用 capability 检索记忆，维护 Redis 短期历史，调用模型并安排后台写入
+
 src/untrusted/chat_app.py
-  - 维护对话流程
+  - 提供直接连接 Vault 的本地开发入口
   - 调用外部聊天模型
   - 调用 memory_extractor
   - 通过 src/interface/vault_api.py 访问 vault
@@ -122,14 +129,14 @@ client 验证模拟 quote 字段和签名
 双方用 X25519 shared secret 派生 channel_key
         |
         v
-后续 provision_user_key / store / retrieve 走 AESGCM 加密 JSON
+通过 AES-GCM 加密的消息注入用户密钥并获取 capability
 ```
 
 这个流程的价值是：
 
 - 提前形成“先验证 vault 身份，再建立加密信道，再注入 key”的接口形态。
 - 让客户端代码适配未来 remote attestation。
-- 让 vault API 从明文 socket 请求过渡到加密请求。
+- 保护经 FastAPI 转发的密钥注入内容。
 - 为未来 RA-TLS 或真实 RA 握手保留替换点。
 
 它的限制是：
@@ -145,7 +152,19 @@ client 验证模拟 quote 字段和签名
 
 当前系统已经从单一全局 `memory.key` 方案，推进到 per-user key 注入方案。
 
-当前流程为：
+### 4.1 SDK 与 FastAPI
+
+SDK 从本机密钥文件读取或生成密钥，经 `/vault/handshake` 和 `/vault/provision` 完成注入。为兼容已有用户，客户端密钥目录、模拟 quote 的 vault_id 和 measurement 保持原值。
+
+Vault 签发绑定到用户的 bearer capability，当前有效期 3600 秒，只授予 `store` 和 `retrieve`。Agent 能看到凭证和用户消息。Agent 发往本地 socket 的 `capability_request` 不使用密钥注入阶段的 AES-GCM 信道。凭证必须保密，模拟证明不提供宿主隔离。
+
+默认模式先向 Vault 检索，成功后再读 Redis 和调用聊天模型。成功但无匹配记忆时返回空上下文。缺少凭证、凭证失效、权限不足或检索失败都会中止当前请求。只有明确收到 `401 invalid_capability` 时，SDK 才会刷新并重发一次。握手、注入和聊天的单次 HTTP 超时默认 30 秒。超时不会自动重发。
+
+Redis 按凭证指纹和 session ID 隔离历史。刷新凭证会改变指纹，之前的短期历史不会自动迁移。显式 `no_vault=true` 跳过长期记忆读写，短期历史仅按无记忆命名空间和 session ID 区分。无记忆模式没有用户身份认证，不能把 session ID 当作身份凭证。
+
+### 4.2 本地调试入口
+
+下图仅对应 `chat_app.py` 的直接连接流程。默认记忆目录可用 `VAULT_DATA_DIR` 覆盖。
 
 ```text
 src/untrusted/chat_app.py
@@ -409,10 +428,10 @@ retrieve:
 建议按以下顺序推进：
 
 1. 保持当前 direct 原型稳定，补充最小测试集。
-2. 将 README 与当前代码状态同步，明确模拟 RA 和 per-user key 方案。
+2. 增加凭证吊销及与真实用户身份的绑定。
 3. 收紧 manifest，避免真实 API key 写入生成文件。
 4. 为 embedding provider 增加抽象，为本地 embedding 迁移做准备。
-5. 设计 memory schema 的 `canonical_content`、`fact_key` 和 merge 逻辑。
+5. 评估记忆合并与冲突替换的准确率。
 6. 增加 memory management CLI，支持 list/delete/export/cleanup。
 7. 有 SGX 环境后优先验证 sealing。
 8. 再引入真实 remote attestation 或 RA-TLS，用于远程密钥注入。

@@ -9,9 +9,8 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 
-from interface.vault_api import VaultApiError
 from untrusted import agent_runtime
-from untrusted.agent_runtime import AgentService, AgentServiceError
+from untrusted.agent_runtime import AgentService
 
 
 class FakeRedis:
@@ -92,16 +91,6 @@ def test_agent_service_capability() -> None:
         service.store_memory_background(capability, "我喜欢测试")
         _assert(stored_capabilities == [capability], "store did not use request capability")
 
-        def reject_retrieve(token: str, query: str, top_k: int, threshold: float) -> str:
-            # 输入 capability 和检索参数；输出无；作用是模拟无效或过期 capability。
-            """模拟拒绝访问的测试路径。"""
-            raise VaultApiError("capability 无效")
-
-        agent_runtime.retrieve_context_with_capability = reject_retrieve
-        degraded = service.generate_reply(capability, "conversation-2", "你好")
-        _assert(degraded["reply"] == "测试回复", "vault failure did not degrade to LLM chat")
-        _assert(degraded["memory_context_used"] is False, "degraded chat should not use memory context")
-
         print("agent service capability OK")
     finally:
         agent_runtime.retrieve_context_with_capability = original_retrieve
@@ -109,8 +98,8 @@ def test_agent_service_capability() -> None:
         agent_runtime.extract_memories = original_extract
 
 
-def test_agent_service_without_vault_capability_degrades_to_chat() -> None:
-    """验证 agent_service_without_vault_capability_degrades_to_chat 的行为符合预期。"""
+def test_explicit_no_vault_chat() -> None:
+    """无记忆聊天只访问短期历史。"""
     service = AgentService("redis://unused", "unused")
     fake_redis = FakeRedis()
     service._redis = fake_redis
@@ -139,4 +128,4 @@ def test_agent_service_without_vault_capability_degrades_to_chat() -> None:
 
 if __name__ == "__main__":
     test_agent_service_capability()
-    test_agent_service_without_vault_capability_degrades_to_chat()
+    test_explicit_no_vault_chat()

@@ -1,6 +1,9 @@
+import io
+import json
 import sys
 import tempfile
 import urllib.error
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -12,9 +15,8 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 
-from client import agent_client
 from client.agent_client import (
-    DEFAULT_TIMEOUT_SECONDS,
+    InvalidCapabilityError,
     AgentClientError,
     ConfidentialAgentClient,
 )
@@ -99,7 +101,7 @@ def test_high_level_client() -> None:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
-                raise AgentClientError("capability expired")
+                raise InvalidCapabilityError("capability expired")
             seen_capabilities.append(headers["X-Vault-Capability"])
             return {"reply": "刷新成功"}
 
@@ -112,34 +114,43 @@ def test_high_level_client() -> None:
         print("high-level client OK")
 
 
-def test_high_level_client_no_vault_mode() -> None:
-    """验证 high_level_client_no_vault_mode 的行为符合预期。"""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        key_file = Path(temp_dir) / "alice.key"
-        client = ConfidentialAgentClient(
-            user_id="alice",
-            api_base_url="http://unused",
-            session_id="conversation-no-vault",
-            key_file=key_file,
-            allow_no_vault=True,
-        )
-        client._provisioning_client = FailingProvisioningClient()
+def test_provision_failure_does_not_send_chat() -> None:
+    client = ConfidentialAgentClient("alice", user_key=Fernet.generate_key())
+    client._provisioning_client = FailingProvisioningClient()
+    client._post_json = Mock()
+    try:
+        client.chat("你好")
+    except AgentClientError:
+        client._post_json.assert_not_called()
+        assert not client._no_vault_mode
+    else:
+        raise AssertionError("provisioning failure silently disabled memory")
 
-        seen_headers: list[dict] = []
 
-        def successful_post(path, payload, headers=None):
-            """模拟成功的测试响应。"""
-            seen_headers.append(headers or {})
-            return {"reply": f"无 vault: {payload['message']}"}
+def test_only_invalid_capability_retries_once() -> None:
+    for status, detail, expected in [
+        (401, "invalid_capability", 2),
+        (401, "missing_capability", 1),
+        (403, "insufficient_scope", 1),
+        (503, "unavailable", 1),
+    ]:
+        client = ConfidentialAgentClient("alice", user_key=Fernet.generate_key())
+        provisioner = FakeProvisioningClient()
+        client._provisioning_client = provisioner
 
-        client._post_json = successful_post
-        reply = client.chat("你好")
+        def fail(*args, **kwargs):
+            body = json.dumps({"detail": detail}).encode()
+            raise urllib.error.HTTPError("http://unused", status, "", {}, io.BytesIO(body))
 
-        _assert(reply == "无 vault: 你好", "no-vault client did not return chat reply")
-        _assert(client._no_vault_mode is True, "client did not enter no-vault mode")
-        _assert(seen_headers == [{}], "no-vault client should not send capability header")
-
-        print("high-level client no-vault OK")
+        with patch("urllib.request.urlopen", side_effect=fail) as post:
+            try:
+                client.chat("你好")
+            except AgentClientError as exc:
+                assert isinstance(exc, InvalidCapabilityError) == (expected == 2)
+            else:
+                raise AssertionError("failed HTTP request did not raise")
+            assert post.call_count == provisioner.calls == expected
+            assert not client._no_vault_mode
 
 
 def test_high_level_client_explicit_no_vault_skips_provisioning() -> None:
@@ -154,10 +165,12 @@ def test_high_level_client_explicit_no_vault_skips_provisioning() -> None:
             no_vault=True,
         )
         client._provisioning_client = UnexpectedProvisioningClient()
-        client._post_json = lambda path, payload, headers=None: {"reply": "普通聊天"}
+        client._post_json = Mock(return_value={"reply": "普通聊天"})
 
         reply = client.chat("你好")
 
+        assert client._post_json.call_args.args[1]["no_vault"] is True
+        assert client._post_json.call_args.args[2] == {}
         _assert(reply == "普通聊天", "explicit no-vault chat failed")
         _assert(client._access is None, "explicit no-vault mode created vault access")
         _assert(not key_file.exists(), "explicit no-vault mode created a key file")
@@ -165,37 +178,24 @@ def test_high_level_client_explicit_no_vault_skips_provisioning() -> None:
 
 def test_high_level_client_reports_timeout_separately() -> None:
     """HTTP 读取超时不应被报告为连接失败。"""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        client = ConfidentialAgentClient(
-            user_id="alice",
-            api_base_url="http://unused",
-            key_file=Path(temp_dir) / "alice.key",
-            allow_no_vault=True,
-        )
-        original_urlopen = agent_client.urllib.request.urlopen
-
-        def timed_out(*args, **kwargs):
-            """模拟 urllib 读取超时。"""
-            raise urllib.error.URLError(TimeoutError("timed out"))
-
-        try:
-            agent_client.urllib.request.urlopen = timed_out
+    for timeout in (30.0, 2.5):
+        options = {} if timeout == 30 else {"timeout_seconds": timeout}
+        client = ConfidentialAgentClient("alice", user_key=Fernet.generate_key(), **options)
+        client._provisioning_client = FakeProvisioningClient()
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError(TimeoutError())) as post:
             try:
-                client._post_json("/chat", {"session_id": "s", "message": "你好"})
+                client.chat("你好")
             except AgentClientError as exc:
-                _assert("请求超时" in str(exc), "timeout was reported as a connection failure")
-                _assert(
-                    f"{DEFAULT_TIMEOUT_SECONDS:g} 秒" in str(exc),
-                    "timeout message omitted the configured wait",
-                )
+                assert "请求超时" in str(exc) and f"{timeout:g} 秒" in str(exc)
             else:
                 raise AssertionError("timeout did not raise AgentClientError")
-        finally:
-            agent_client.urllib.request.urlopen = original_urlopen
+            assert post.call_count == 1 and post.call_args.kwargs["timeout"] == timeout
+            assert client._provisioning_client.calls == 1
 
 
 if __name__ == "__main__":
     test_high_level_client()
-    test_high_level_client_no_vault_mode()
+    test_provision_failure_does_not_send_chat()
+    test_only_invalid_capability_retries_once()
     test_high_level_client_explicit_no_vault_skips_provisioning()
     test_high_level_client_reports_timeout_separately()

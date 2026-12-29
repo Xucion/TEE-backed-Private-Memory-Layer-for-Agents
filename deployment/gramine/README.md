@@ -1,12 +1,12 @@
 # Gramine Direct
 
-在项目根目录执行：
+Gramine Direct 只验证兼容性，不提供 SGX 硬件隔离。模板包含示例机器的 Python 3.12 和虚拟环境路径，运行前请按本机环境调整入口、挂载和 `PYTHONPATH`。仓库改名或移动后，请在新目录重新生成 manifest。
 
 ```bash
 export DASHSCOPE_API_KEY="your_dashscope_api_key"
 
 gramine-manifest \
-  -Dproject_dir=$(pwd) \
+  -Dproject_dir="$PWD" \
   deployment/gramine/vault.manifest.template \
   deployment/gramine/vault.manifest
 

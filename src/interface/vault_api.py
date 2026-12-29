@@ -39,6 +39,10 @@ logger = logging.getLogger(__name__)
 class VaultApiError(Exception):
     """当不受信任的应用无法完成 vault 请求时抛出。"""
 
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 def _vault_host() -> str:
     # 输入环境变量；输出 vault 主机地址；作用是读取 VAULT_HOST 或使用默认值。
@@ -86,14 +90,14 @@ def _send_request(request: dict[str, Any]) -> dict[str, Any]:
         response = json.loads(raw_response.decode("utf-8"))
         if not isinstance(response, dict):
             raise VaultApiError("Vault 服务器返回了非对象类型的响应")
-    except (OSError, json.JSONDecodeError, VaultApiError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, VaultApiError) as exc:
         logger.exception("Vault 请求失败")
         raise VaultApiError(str(exc)) from exc
 
     if response.get("ok") is not True:
         error = str(response.get("error", "未知的 vault 错误"))
         logger.error("Vault 服务器拒绝了请求: %s", error)
-        raise VaultApiError(error)
+        raise VaultApiError(error, code=response.get("code"))
 
     data = response.get("data", {})
     if not isinstance(data, dict):
@@ -555,7 +559,7 @@ def retrieve_context_with_capability(
             "threshold": threshold,
         },
     )
-    memory_context = data.get("memory_context", "")
+    memory_context = data.get("memory_context")
     if not isinstance(memory_context, str):
         raise VaultApiError("Vault 服务器返回了无效的 memory_context")
     return memory_context

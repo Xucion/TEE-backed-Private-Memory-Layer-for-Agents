@@ -7,7 +7,6 @@ from langchain_community.chat_models import ChatTongyi
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from interface.vault_api import (
-    VaultApiError,
     retrieve_context_with_capability,
     store_memories_with_capability,
 )
@@ -183,21 +182,17 @@ class AgentService:
         if not user_message:
             raise AgentServiceError("message cannot be empty")
 
-        history = self._load_history(capability, session_id)
-
+        # 先校验 capability，拒绝的请求不能读取历史或发送给聊天模型。
         memory_context = ""
-        if capability:
-            try:
-                memory_context = retrieve_context_with_capability(
-                    capability,
-                    user_message,
-                    top_k=3,
-                    threshold=0.4,
-                )
-            except VaultApiError:
-                logger.exception("Vault capability retrieval failed; continuing without memory context")
-                memory_context = ""
+        if capability is not None:
+            memory_context = retrieve_context_with_capability(
+                capability,
+                user_message,
+                top_k=3,
+                threshold=0.4,
+            )
 
+        history = self._load_history(capability, session_id)
         messages = self._build_messages(
             history,
             user_message,

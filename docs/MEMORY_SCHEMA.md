@@ -1,6 +1,6 @@
 # Memory Schema Design
 
-本文档定义 Confidential Agent Memory Vault 的长期记忆设计策略。目标是把当前的“加密向量存储”逐步升级为企业 Agent 可使用、可解释、可治理、可遗忘的长期记忆系统。
+本文档说明 TEE-backed Private Memory Layer for Agents 的长期记忆结构、合并规则和生命周期。
 
 当前文档只描述设计策略，不要求立即修改代码。
 
@@ -616,7 +616,7 @@ retrieve 流程应当是：
 
 memory schema 需要服从 vault 的安全边界：
 
-- `user_id` 来自 secure request，不信任 memory payload 自带的 `user_id`。
+- Vault 从已验证的 capability 或安全会话中取得 `user_id`，不信任记忆载荷自带的用户标识。
 - `src/untrusted/memory_extractor.py` 只生成候选 memory。
 - `src/trusted/vault_server.py` 必须重新校验所有字段。
 - `src/trusted/memory_store.py` 负责最终规范化、去重、合并、冲突处理。

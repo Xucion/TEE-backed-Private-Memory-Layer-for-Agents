@@ -3,6 +3,8 @@
 #-> list -> forget
 
 import sys
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any
 
@@ -67,23 +69,16 @@ def _find_by_content(memories: list[dict[str, Any]], text: str) -> dict[str, Any
     return None
 
 
-def _cleanup_user_file(user_id: str) -> None:
-    """清理测试用户的记忆文件。"""
-    memory_file = memory_store._memory_file_for_user(user_id)
-    if memory_file.exists():
-        memory_file.unlink()
-
-
 def test_memory_lifecycle() -> None:
-    """验证 memory_lifecycle 的行为符合预期。"""
-    memory_store._embeddings = FakeEmbeddings()
-    memory_retriever._embeddings = FakeEmbeddings()
-
+    """只在临时目录读写测试记忆，退出后恢复原始配置。"""
     user_id = "lifecycle_test_user"
     user_key = Fernet.generate_key()
-    _cleanup_user_file(user_id)
-
-    try:
+    with (
+        tempfile.TemporaryDirectory() as temp,
+        patch.object(memory_store, "MEMORY_DIR", Path(temp)),
+        patch.object(memory_store, "_embeddings", FakeEmbeddings()),
+        patch.object(memory_retriever, "_embeddings", FakeEmbeddings()),
+    ):
         # 1. New fact is stored as active schema v1 memory.
         first_preference = _validated_memory(
             content="用户喜欢喝粥",
@@ -199,8 +194,6 @@ def test_memory_lifecycle() -> None:
         _assert(forgotten_preference.get("forgotten_reason") == "user_requested", "forgotten reason mismatch")
 
         print("memory lifecycle OK")
-    finally:
-        _cleanup_user_file(user_id)
 
 
 if __name__ == "__main__":

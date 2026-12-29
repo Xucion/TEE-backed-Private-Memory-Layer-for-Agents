@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from common.capability_errors import INSUFFICIENT_SCOPE, INVALID_CAPABILITY
 from common.sim_secure_channel import (
     SecureChannelError,
     canonical_json,
@@ -111,6 +112,10 @@ logger = logging.getLogger(__name__)
 
 class VaultError(Exception):
     """预期的请求或验证失败，将返回给 vault 客户端。"""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _load_sim_ra_private_key():
@@ -726,6 +731,8 @@ class VaultRequestHandler(socketserver.StreamRequestHandler):
         except VaultError as exc:
             logger.warning("请求被拒绝: %s", exc)
             response = _failure(str(exc))
+            if exc.code:
+                response["code"] = exc.code
         except Exception:
             logger.exception("未处理的 vault 服务器错误")
             response = _failure("vault 服务器内部错误")
@@ -780,17 +787,17 @@ def _resolve_capability(token: Any, required_scope: str) -> str:
     # 输入 capability 和所需权限；输出绑定 user_id；作用是校验 bearer token、期限和 scope。
     """解析并校验 capability。"""
     if not isinstance(token, str) or not token:
-        raise VaultError("缺少 capability")
+        raise VaultError("缺少 capability", code=INVALID_CAPABILITY)
 
     _purge_expired_capabilities()
     with _CAPABILITY_LOCK:
         record = _CAPABILITIES.get(token)
 
         if record is None:
-            raise VaultError("capability 无效")
+            raise VaultError("capability 无效或已过期", code=INVALID_CAPABILITY)
 
         if required_scope not in record["scopes"]:
-            raise VaultError("capability 权限不足")
+            raise VaultError("capability 权限不足", code=INSUFFICIENT_SCOPE)
 
         return str(record["user_id"])
 
